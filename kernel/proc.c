@@ -18,6 +18,8 @@ struct spinlock pid_lock;
 extern void forkret(void);
 static void wakeup1(struct proc *chan);
 static void freeproc(struct proc *p);
+// 加一个前向声明
+char*           state2char(enum procstate state);
 
 extern char trampoline[];  // trampoline.S
 
@@ -271,6 +273,8 @@ int fork(void) {
 // Caller must hold p->lock.
 void reparent(struct proc *p) {
   struct proc *pp;
+  // 子进程数量
+  int children = 0;
 
   for (pp = proc; pp < &proc[NPROC]; pp++) {
     // this code uses pp->parent without holding pp->lock.
@@ -282,6 +286,8 @@ void reparent(struct proc *p) {
       // because only the parent changes it, and we're the parent.
       acquire(&pp->lock);
       pp->parent = initproc;
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n", p->pid, children, pp->pid, pp->name, state2char(pp->state));
+      children++;
       // we should wake up init here, but that would require
       // initproc->lock, which would be a deadlock, since we hold
       // the lock on one of init's children (pp). this is why
@@ -300,6 +306,7 @@ void exit(int status) {
   if (p == initproc) panic("init exiting");
 
   // Close all open files.
+  // 关闭所有打开文件
   for (int fd = 0; fd < NOFILE; fd++) {
     if (p->ofile[fd]) {
       struct file *f = p->ofile[fd];
@@ -330,6 +337,7 @@ void exit(int status) {
   // as anything else.
   acquire(&p->lock);
   struct proc *original_parent = p->parent;
+  exit_info("proc %d exit, parent pid %d, name %s, state %s\n", p->pid, original_parent->pid, original_parent->name, state2char(original_parent->state));
   release(&p->lock);
 
   // we need the parent's lock in order to wake it up from wait().
@@ -339,9 +347,11 @@ void exit(int status) {
   acquire(&p->lock);
 
   // Give any children to init.
+  // 调用reparent将当前进程的所有子进程交给初始进程init 
   reparent(p);
 
   // Parent might be sleeping in wait().
+  // 更改当前进程状态
   wakeup1(original_parent);
 
   p->xstate = status;
@@ -350,13 +360,14 @@ void exit(int status) {
   release(&original_parent->lock);
 
   // Jump into the scheduler, never to return.
+  // 进入调度器
   sched();
   panic("zombie exit");
 }
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -395,12 +406,13 @@ int wait(uint64 addr) {
     }
 
     // No point waiting if we don't have any children.
-    if (!havekids || p->killed) {
+    if (!havekids || p->killed || flags) { //flags为1时表示不需要进行阻塞等待
       release(&p->lock);
       return -1;
     }
 
     // Wait for a child to exit.
+    // 需要进行阻塞等待
     sleep(p, &p->lock);  // DOC: wait-sleep
   }
 }
@@ -618,4 +630,63 @@ void procdump(void) {
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+
+char* state2char(enum procstate state) {
+  switch (state)
+  {
+  case UNUSED:
+    return "UNUSED";
+  case SLEEPING:
+    return "SLEEPING";
+  case RUNNABLE:
+    return "RUNNABLE";
+  case RUNNING:
+    return "RUNNING";
+  case ZOMBIE:
+    return "ZOMBIE";
+  default:
+    return "unknown";
+  }
+}
+
+
+void myyield(void) {
+  // 获取当前进程结构体
+  struct proc *p = myproc();
+  // 当前CPU
+  // struct cpu *c = mycpu();
+  acquire(&p->lock);
+  // 打印地址一般需要 void* 类型
+  printf("Save the context of the process to the memory region from address %p to %p\n", 
+        (void *)&p->context, (void *)((char *)&p->context + sizeof(p->context))); // 非常坑
+
+  printf("Current running process pid is %d and user pc is %p\n", p->pid, (void *)p->trapframe->epc);
+  release(&p->lock);
+
+  // struct proc *next_p; // 下一个调度进程
+  int next_found = NPROC;
+  for (int i = 0; i < NPROC; i++) {
+    struct proc *pp = &proc[i];
+    acquire(&pp->lock);
+    if (pp->state == RUNNABLE) {
+      // 找到下一个可运行进程
+      printf("Next runnable process pid is %d and user pc is %p\n", pp->pid, (void *)pp->trapframe->epc);
+      // next_p = pp;
+      next_found = i;
+      release(&pp->lock);
+      break;
+    }
+    release(&pp->lock);
+  }
+
+  if (next_found < NPROC) {
+    yield();
+  } else {
+   // 没有找到可运行进程
+    printf("No other runnable process, continue to run the current process\n");
+  }
+  return ;
+
 }
