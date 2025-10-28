@@ -6,6 +6,7 @@
 #include "defs.h"
 #include "fs.h"
 
+#define SSTATUS_SUM 1L << 18
 /*
  * the kernel's page table.
  */
@@ -43,6 +44,41 @@ void kvminit() {
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
   kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+}
+
+//直接创建一个新的内核页表，并将其地址k_pagetable返回
+pagetable_t
+proc_kvminit() {
+  // pagetable_t pagetable = (pagetable_t)kalloc();
+  pagetable_t pagetable = (pagetable_t)uvmcreate();
+  // 返回0表示创建失败
+  // OOM
+  if (pagetable == 0)
+    return 0;
+  // memset(pagetable, 0, PGSIZE);
+   // uart registers
+  vmmap(pagetable, UART0, UART0, PGSIZE, PTE_R | PTE_W);
+
+  // virtio mmio disk interface
+  vmmap(pagetable, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
+
+  // CLINT
+  // vmmap(pagetable, CLINT, CLINT, 0x10000, PTE_R | PTE_W);
+
+  // PLIC
+  vmmap(pagetable, PLIC, PLIC, 0x400000, PTE_R | PTE_W);
+
+  // map kernel text executable and read-only.
+  vmmap(pagetable, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
+
+  // map kernel data and the physical RAM we'll make use of.
+  vmmap(pagetable, (uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext, PTE_R | PTE_W);
+
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  vmmap(pagetable, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+
+  return pagetable;
 }
 
 // Switch h/w page table register to the kernel's page table,
@@ -104,6 +140,10 @@ void kvmmap(uint64 va, uint64 pa, uint64 sz, int perm) {
   if (mappages(kernel_pagetable, va, sz, pa, perm) != 0) panic("kvmmap");
 }
 
+void vmmap(pagetable_t pagetable, uint64 va, uint64 pa, uint64 sz, int perm) {
+  if (mappages(pagetable, va, sz, pa, perm) != 0) panic("vmmap");
+}
+
 // translate a kernel virtual address to
 // a physical address. only needed for
 // addresses on the stack.
@@ -114,6 +154,7 @@ uint64 kvmpa(uint64 va) {
   uint64 pa;
 
   pte = walk(kernel_pagetable, va, 0);
+  // pte = walk(myproc()->k_pagetable, va, 0);
   if (pte == 0) panic("kvmpa");
   if ((*pte & PTE_V) == 0) panic("kvmpa");
   pa = PTE2PA(*pte);
@@ -243,6 +284,82 @@ void freewalk(pagetable_t pagetable) {
   kfree((void *)pagetable);
 }
 
+// 释放内核页表
+// 释放页表，而不必释放叶子物理内存页面。
+// 因此只需要修改pte条目
+// void proc_freewalk(pagetable_t pagetable) {
+//   // there are 2^9 = 512 PTEs in a page table.
+//   for (int i = 0; i < 512; i++) {
+//     pte_t pte = pagetable[i];
+//     if(pte && PTE_V){
+//       pagetable[i] = 0;
+//       if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+//         uint64 child = PTE2PA(pte);
+//         proc_freewalk((pagetable_t)child);
+//       }
+//     }
+//   }
+//   kfree((void *)pagetable);
+// }
+void pte_to_flags(int flags, char *buf) {
+  buf[0] = (flags & PTE_R) ? 'r' : '-';
+  buf[1] = (flags & PTE_W) ? 'w' : '-';
+  buf[2] = (flags & PTE_X) ? 'x' : '-';
+  buf[3] = (flags & PTE_U) ? 'u' : '-';
+  buf[4] = '\0';
+}
+
+void proc_freewalk(pagetable_t pagetable) {
+  for(uint64 i = 0; i < 512; ++i) {
+    pte_t pte = pagetable[i];
+    if(!(pte & PTE_V)) continue;
+    pagetable_t sub = (pagetable_t)PTE2PA(pte);
+    for(uint64 j = 0; j < 512; ++j) {
+      if(!(sub[j] & PTE_V)) continue;
+      uint64 va = ((i << 18) | (j << 9)) << 12;
+      // 不要释放用户空间，但是要释放内核空间
+      if(va >= PLIC) {
+        kfree((void*)PTE2PA(sub[j]));
+      }
+    }
+    kfree((void*)sub);
+  }
+  kfree((void*)pagetable);
+}
+
+
+void _vmprint(pagetable_t pagetable, uint64 va, int level) {
+  char flags[5];
+  flags[4] = '\0';
+  if(level == 0) {
+    for(int i = 0; i < 512; ++i) {
+      pte_t *pte = &pagetable[i];
+      if(!(*pte & PTE_V)) continue;
+      pte_to_flags(PTE_FLAGS(*pte), flags);
+      uint64 pa = PTE2PA(*pte);
+      printf("||   ||   ||idx: %d: va: %p -> pa: %p, flags: %s\n", i, va | ((uint64)i << PXSHIFT(0)), pa, flags);
+    }
+    return;
+  }
+  for(int i = 0; i < 512; ++i) {
+    pte_t *pte = &pagetable[i];
+    if(!(*pte & PTE_V)) continue;
+    pte_to_flags(PTE_FLAGS(*pte), flags);
+    if(level == 1) printf("||   ");
+    uint64 pa = PTE2PA(*pte);
+    printf("||idx: %d: pa: %p, flags: %s\n", i, pa, flags);
+    _vmprint((pagetable_t)pa, va | (i << PXSHIFT(level)), level - 1);
+  }
+}
+
+// 跟freewalk不同，这里需要使用递归打印每一层的页表
+// 而且因为需要打印虚拟地址，因此需要传递虚拟地址，这个跟xv6不太一样
+void vmprint(pagetable_t pagetable) {
+  printf("page table %p\n", pagetable);
+  // 虚拟地址顺便传递一个进去，后面会改成正确的虚拟地址
+  _vmprint(pagetable, 0, 2);
+}
+
 // Free user memory pages,
 // then free page-table pages.
 void uvmfree(pagetable_t pagetable, uint64 sz) {
@@ -315,61 +432,74 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy from user to kernel.
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
+// int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
+//   uint64 n, va0, pa0;
+
+//   while (len > 0) {
+//     va0 = PGROUNDDOWN(srcva);
+//     pa0 = walkaddr(pagetable, va0);
+//     if (pa0 == 0) return -1;
+//     n = PGSIZE - (srcva - va0);
+//     if (n > len) n = len;
+//     memmove(dst, (void *)(pa0 + (srcva - va0)), n);
+
+//     len -= n;
+//     dst += n;
+//     srcva = va0 + PGSIZE;
+//   }
+//   return 0;
+// }
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyin_new(pagetable, dst, srcva, len);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // Copy a null-terminated string from user to kernel.
 // Copy bytes to dst from virtual address srcva in a given page table,
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
-int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
+// int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
+//   uint64 n, va0, pa0;
+//   int got_null = 0;
 
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
+//   while (got_null == 0 && max > 0) {
+//     va0 = PGROUNDDOWN(srcva);
+//     pa0 = walkaddr(pagetable, va0);
+//     if (pa0 == 0) return -1;
+//     n = PGSIZE - (srcva - va0);
+//     if (n > max) n = max;
 
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
+//     char *p = (char *)(pa0 + (srcva - va0));
+//     while (n > 0) {
+//       if (*p == '\0') {
+//         *dst = '\0';
+//         got_null = 1;
+//         break;
+//       } else {
+//         *dst = *p;
+//       }
+//       --n;
+//       --max;
+//       p++;
+//       dst++;
+//     }
 
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+//     srcva = va0 + PGSIZE;
+//   }
+//   if (got_null) {
+//     return 0;
+//   } else {
+//     return -1;
+//   }
+// }
+int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
+{
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyinstr_new(pagetable, dst, srcva, max);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // check if use global kpgtbl or not
@@ -378,4 +508,37 @@ int test_pagetable() {
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
+}
+
+//把进程的用户页表映射到内核页表
+int sync_pagetable(pagetable_t pagetable, pagetable_t kpagetable) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    if(!(pte & PTE_V)) continue;
+    // 一级页表
+    uint64 va = (i << 18) << 12;  //L0
+    //地址上界为 PLIC
+    if(va >= PLIC)  break;
+    // 如果 pagetable[i] 是叶子 PTE（有 R/W/X），直接复制到 kpagetable
+    // 大页
+    // if (pte & (PTE_R | PTE_W | PTE_X)) {
+    //   kpagetable[i] = pte;
+    //   continue;
+    // }
+    //如果内核页表对应的二级页表不存在，则创建
+    if(!(kpagetable[i] & PTE_V)) {
+      pagetable_t p = kalloc();  
+      if(p == 0)  return -1; //没有了
+      memset(p, 0, PGSIZE);
+      kpagetable[i] = PA2PTE(p) | PTE_V; 
+    }
+    //二级页表
+    pagetable_t sub_pagetable = (pagetable_t)PTE2PA(pagetable[i]), sub_kpagetable = (pagetable_t)PTE2PA(kpagetable[i]);
+    for(uint64 j = 0; j < 512; ++j) {
+      uint64 va2 = ((i << 18) | (j << 9)) << 12;
+      if(va2 >= PLIC) break;
+      sub_kpagetable[j] = sub_pagetable[j];
+    }
+  }
+  return 0;
 }

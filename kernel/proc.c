@@ -37,6 +37,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;
   }
   kvminithart();
 }
@@ -111,6 +112,22 @@ found:
     return 0;
   }
 
+  // An empty kernel page table for this process
+  p->k_pagetable = proc_kvminit();
+  if (p->k_pagetable == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // Allocate a page for the process's kernel stack.
+  // Map it high in memory, followed by an invalid
+  // guard page.
+  if (p->kstack_pa == 0) panic("kalloc");
+  uint64 va = KSTACK((int)(p - proc));
+  vmmap(p->k_pagetable, va, (uint64)p->kstack_pa, PGSIZE, PTE_R | PTE_W);
+  p->kstack = va; 
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -127,7 +144,10 @@ static void freeproc(struct proc *p) {
   if (p->trapframe) kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
+  if (p->k_pagetable) proc_freewalk(p->k_pagetable);
+  p->kstack = 0;
   p->pagetable = 0;
+  p->k_pagetable = 0;
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -192,6 +212,7 @@ void userinit(void) {
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  sync_pagetable(p->pagetable, p->k_pagetable);
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -216,8 +237,13 @@ int growproc(int n) {
     if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
       return -1;
     }
+    if (sync_pagetable(p->pagetable, p->k_pagetable) < 0) {
+      return -1;
+    }
   } else if (n < 0) {
+     //在内存减少的情况下，uvmdealloc 不做任何操作，我也不同步页表
     sz = uvmdealloc(p->pagetable, sz, sz + n);
+    
   }
   p->sz = sz;
   return 0;
@@ -242,6 +268,11 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+  if (sync_pagetable(np->pagetable , np->k_pagetable) < 0) {
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
 
   np->parent = p;
 
@@ -430,11 +461,17 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        //load the kernel page table for this process
+        w_satp(MAKE_SATP(p->k_pagetable));
+        // flush TLB
+        sfence_vma();
         swtch(&c->context, &p->context);
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
+
+        kvminithart();
 
         found = 1;
       }
