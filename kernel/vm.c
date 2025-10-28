@@ -337,7 +337,8 @@ void _vmprint(pagetable_t pagetable, uint64 va, int level) {
       if(!(*pte & PTE_V)) continue;
       pte_to_flags(PTE_FLAGS(*pte), flags);
       uint64 pa = PTE2PA(*pte);
-      printf("||   ||   ||idx: %d: va: %p -> pa: %p, flags: %s\n", i, va | ((uint64)i << PXSHIFT(0)), pa, flags);
+      uint64 va_now = va | ((uint64)i << PXSHIFT(0));
+      printf("||   ||   ||idx: %d: va: %p -> pa: %p, flags: %s\n", i, va_now, pa, flags);
     }
     return;
   }
@@ -348,7 +349,8 @@ void _vmprint(pagetable_t pagetable, uint64 va, int level) {
     if(level == 1) printf("||   ");
     uint64 pa = PTE2PA(*pte);
     printf("||idx: %d: pa: %p, flags: %s\n", i, pa, flags);
-    _vmprint((pagetable_t)pa, va | (i << PXSHIFT(level)), level - 1);
+    uint64 va_now = va | ((uint64)i << PXSHIFT(level));
+    _vmprint((pagetable_t)pa, va_now, level - 1);
   }
 }
 
